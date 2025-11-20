@@ -1,0 +1,214 @@
+# bot.py
+# Código del bot de administración
+
+import logging
+import sqlite3
+from datetime import datetime, time
+import pytz
+from telegram import Update, ParseMode
+from telegram.ext import (
+    Updater, CommandHandler, MessageHandler,
+    Filters, CallbackContext, ConversationHandler
+)
+
+BOT_TOKEN = "AQUÍ_TU_TOKEN"  # Pega tu token aquí
+ADMIN_ID = 123456789          # Pega tu chat ID aquí
+QR_FILE = "qr/qr.png"
+TIMEZONE = "America/La_Paz"
+HORARIO_INICIO = time(5, 0)
+HORARIO_FIN = time(12, 0)
+REPORTE_HORA = 23
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+db = sqlite3.connect("data.db", check_same_thread=False)
+cur = db.cursor()
+
+cur.execute("""
+CREATE TABLE IF NOT EXISTS pagos(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tg_id INTEGER,
+    monto REAL,
+    estado TEXT,
+    comprobante TEXT,
+    fecha TEXT
+)
+""")
+cur.execute("""
+CREATE TABLE IF NOT EXISTS retiros(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tg_id INTEGER,
+    monto REAL,
+    estado TEXT,
+    fecha TEXT
+)
+""")
+db.commit()
+
+PEDIR_MONTO, ESPERAR_COMPROBANTE = range(2)
+
+def es_horario():
+    tz = pytz.timezone(TIMEZONE)
+    ahora = datetime.now(tz).time()
+    return HORARIO_INICIO <= ahora <= HORARIO_FIN
+
+def admin(msg, context):
+    context.bot.send_message(ADMIN_ID, msg)
+
+def start(update: Update, context: CallbackContext):
+    update.message.reply_text(
+        "¡Hola! 👋 Bienvenido/a.\n"
+        "Estoy aquí para ayudarte con tus cargas y retiros.\n\n"
+        "Por favor, indica cuánto deseas cargar."
+    )
+    return PEDIR_MONTO
+
+def pedir_monto(update: Update, context: CallbackContext):
+    if not es_horario():
+        update.message.reply_text("⏰ Fuera de horario (5:00–12:00).")
+        return ConversationHandler.END
+    try:
+        monto = float(update.message.text)
+    except:
+        update.message.reply_text("❌ Ingresa un monto válido.")
+        return PEDIR_MONTO
+
+    tg_id = update.effective_user.id
+    cur.execute(
+        "INSERT INTO pagos (tg_id, monto, estado, fecha) VALUES (?, ?, ?, ?)",
+        (tg_id, monto, "pendiente", datetime.now().isoformat())
+    )
+    db.commit()
+    pago_id = cur.lastrowid
+    context.user_data["pago_id"] = pago_id
+
+    update.message.reply_photo(
+        photo=open(QR_FILE, "rb"),
+        caption=f"➡ Monto: {monto} Bs\n➡ ID de solicitud: #{pago_id}\n\n"
+                "📸 Envíame tu comprobante aquí."
+    )
+    return ESPERAR_COMPROBANTE
+
+def recibir_comprobante(update: Update, context: CallbackContext):
+    if not es_horario():
+        update.message.reply_text("⏰ Fuera de horario (5:00–12:00).")
+        return ConversationHandler.END
+    pago_id = context.user_data.get("pago_id")
+    if not pago_id:
+        update.message.reply_text("❌ No encontré solicitud activa.")
+        return ConversationHandler.END
+    file_id = update.message.photo[-1].file_id
+    cur.execute(
+        "UPDATE pagos SET comprobante=?, estado='enviado' WHERE id=?",
+        (file_id, pago_id)
+    )
+    db.commit()
+    update.message.reply_text("✔ Comprobante recibido. El admin lo revisará.")
+    admin(
+        f"📥 Nuevo comprobante\nID pago: #{pago_id}\nUsuario: {update.effective_user.id}",
+        context
+    )
+    context.bot.send_photo(ADMIN_ID, file_id, caption=f"Comprobante de pago #{pago_id}")
+    return ConversationHandler.END
+
+def retiro(update: Update, context: CallbackContext):
+    if not es_horario():
+        update.message.reply_text("⏰ Fuera de horario (5:00–12:00).")
+        return
+    args = context.args
+    if not args:
+        update.message.reply_text("Usa: /retirar 50")
+        return
+    try:
+        monto = float(args[0])
+    except:
+        update.message.reply_text("Monto inválido.")
+        return
+    tg_id = update.effective_user.id
+    cur.execute(
+        "INSERT INTO retiros (tg_id, monto, estado, fecha) VALUES (?, ?, ?, ?)",
+        (tg_id, monto, "pendiente", datetime.now().isoformat())
+    )
+    db.commit()
+    retiro_id = cur.lastrowid
+    update.message.reply_text(f"✔ Solicitud de retiro #{retiro_id} enviada.")
+    admin(
+        f"⚠ Solicitud de RETIRO\nID: #{retiro_id}\nMonto: {monto}\nUsuario: {tg_id}",
+        context
+    )
+
+def confirmar(update: Update, context: CallbackContext):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    try:
+        pago_id = int(context.args[0])
+    except:
+        update.message.reply_text("Usa: /confirmar <id>")
+        return
+    cur.execute("UPDATE pagos SET estado='confirmado' WHERE id=?", (pago_id,))
+    db.commit()
+    update.message.reply_text(f"Pago #{pago_id} confirmado.")
+
+def rechazar(update: Update, context: CallbackContext):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    try:
+        pago_id = int(context.args[0])
+    except:
+        update.message.reply_text("Usa: /rechazar <id>")
+        return
+    cur.execute("UPDATE pagos SET estado='rechazado' WHERE id=?", (pago_id,))
+    db.commit()
+    update.message.reply_text(f"Pago #{pago_id} rechazado.")
+
+def procesar_retiro(update: Update, context: CallbackContext):
+    if update.effective_user.id != ADMIN_ID:
+        return
+    try:
+        r_id = int(context.args[0])
+    except:
+        update.message.reply_text("Usa: /procesar_retiro <id>")
+        return
+    cur.execute("UPDATE retiros SET estado='procesado' WHERE id=?", (r_id,))
+    db.commit()
+    update.message.reply_text(f"Retiro #{r_id} marcado como procesado.")
+
+def reporte_diario(context: CallbackContext):
+    tz = pytz.timezone(TIMEZONE)
+    hoy = datetime.now(tz).date().isoformat()
+    cur.execute("SELECT * FROM pagos WHERE fecha LIKE ?", (f"{hoy}%",))
+    pagos = cur.fetchall()
+    cur.execute("SELECT * FROM retiros WHERE fecha LIKE ?", (f"{hoy}%",))
+    retiros = cur.fetchall()
+    texto = f"📊 *Reporte diario* – {hoy}\n\nPagos del día: {len(pagos)}\n"
+    for p in pagos:
+        texto += f"#{p[0]} - {p[2]} Bs ({p[3]})\n"
+    texto += f"\nRetiros del día: {len(retiros)}\n"
+    for r in retiros:
+        texto += f"#{r[0]} - {r[2]} Bs ({r[3]})\n"
+    context.bot.send_message(ADMIN_ID, texto, parse_mode=ParseMode.MARKDOWN)
+
+def main():
+    updater = Updater(BOT_TOKEN)
+    dp = updater.dispatcher
+    conv = ConversationHandler(
+        entry_points=[CommandHandler("start", start)],
+        states={
+            PEDIR_MONTO: [MessageHandler(Filters.text & ~Filters.command, pedir_monto)],
+            ESPERAR_COMPROBANTE: [MessageHandler(Filters.photo, recibir_comprobante)]
+        },
+        fallbacks=[CommandHandler("start", start)]
+    )
+    dp.add_handler(conv)
+    dp.add_handler(CommandHandler("retirar", retiro))
+    dp.add_handler(CommandHandler("confirmar", confirmar))
+    dp.add_handler(CommandHandler("rechazar", rechazar))
+    dp.add_handler(CommandHandler("procesar_retiro", procesar_retiro))
+    job = updater.job_queue
+    job.run_daily(reporte_diario, time=time(REPORTE_HORA, 0), days=(0,1,2,3,4,5,6))
+    updater.start_polling()
+    updater.idle()
+
+if __name__ == "__main__":
+    main()
